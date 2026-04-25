@@ -24,11 +24,13 @@ class WebsocketPolicyServer:
         host: str = "0.0.0.0",
         port: int | None = None,
         metadata: dict | None = None,
+        default_num_samples: int = 1,
     ) -> None:
         self._policy = policy
         self._host = host
         self._port = port
         self._metadata = metadata or {}
+        self._default_num_samples = default_num_samples
         logging.getLogger("websockets.server").setLevel(logging.INFO)
 
     def serve_forever(self) -> None:
@@ -42,6 +44,9 @@ class WebsocketPolicyServer:
             compression=None,
             max_size=None,
             process_request=_health_check,
+            ping_interval=None,    # disable keepalive pings
+            ping_timeout=None,     # disable ping timeouts
+            close_timeout=30,      # graceful close
         ) as server:
             await server.serve_forever()
 
@@ -55,20 +60,86 @@ class WebsocketPolicyServer:
         while True:
             try:
                 start_time = time.monotonic()
-                obs = msgpack_numpy.unpackb(await websocket.recv())
+                data = msgpack_numpy.unpackb(await websocket.recv())
 
-                infer_time = time.monotonic()
-                action = self._policy.infer(obs)
-                infer_time = time.monotonic() - infer_time
+                # Check if this is a reverse diffusion request
+                if isinstance(data, dict) and data.get("request_type") == "reverse_diffusion":
+                    obs = data["observation"]  # Extract the observation, not the entire data dict
+                    clean_actions = data["clean_actions"]
+                    num_steps = data.get("num_steps", 10)
+                    
+                    infer_time = time.monotonic()
+                    result = self._policy.reverse_diffusion(obs, clean_actions, num_steps=num_steps)
+                    infer_time = time.monotonic() - infer_time
+                    
+                    result["server_timing"] = {
+                        "reverse_diffusion_ms": infer_time * 1000,
+                    }
+                    if prev_total_time is not None:
+                        result["server_timing"]["prev_total_ms"] = prev_total_time * 1000
+                    
+                    await websocket.send(packer.pack(result))
+                elif isinstance(data, dict) and data.get("request_type") == "infer_parallel":
+                    obs = data["observation"]
+                    num_samples = data.get("num_samples", self._default_num_samples)
 
-                action["server_timing"] = {
-                    "infer_ms": infer_time * 1000,
-                }
-                if prev_total_time is not None:
-                    # We can only record the last total time since we also want to include the send time.
-                    action["server_timing"]["prev_total_ms"] = prev_total_time * 1000
+                    infer_time = time.monotonic()
+                    result = self._policy.infer_parallel(obs, num_samples=num_samples)
+                    infer_time = time.monotonic() - infer_time
 
-                await websocket.send(packer.pack(action))
+                    result["server_timing"] = {
+                        "infer_ms": infer_time * 1000,
+                    }
+                    if prev_total_time is not None:
+                        result["server_timing"]["prev_total_ms"] = prev_total_time * 1000
+
+                    await websocket.send(packer.pack(result))
+                elif isinstance(data, dict) and data.get("request_type") == "infer_with_noise":
+                    # Inference with specific noise
+                    obs = data["observation"]
+                    noise = data["noise"]
+                    
+                    infer_time = time.monotonic()
+                    action = self._policy.infer(obs, noise=noise)
+                    infer_time = time.monotonic() - infer_time
+                    
+                    action["server_timing"] = {
+                        "infer_ms": infer_time * 1000,
+                    }
+                    if prev_total_time is not None:
+                        action["server_timing"]["prev_total_ms"] = prev_total_time * 1000
+                    
+                    await websocket.send(packer.pack(action))
+                elif isinstance(data, dict) and data.get("request_type") == "infer":
+                    # Regular inference request
+                    obs = data["observation"]
+                    infer_time = time.monotonic()
+                    action = self._policy.infer(obs)
+                    infer_time = time.monotonic() - infer_time
+
+                    action["server_timing"] = {
+                        "infer_ms": infer_time * 1000,
+                    }
+                    if prev_total_time is not None:
+                        action["server_timing"]["prev_total_ms"] = prev_total_time * 1000
+                    
+                    await websocket.send(packer.pack(action))
+                else:
+                    # Backward compatibility - assume data is the observation directly
+                    obs = data
+                    infer_time = time.monotonic()
+                    action = self._policy.infer(obs)
+                    infer_time = time.monotonic() - infer_time
+
+                    action["server_timing"] = {
+                        "infer_ms": infer_time * 1000,
+                    }
+                    if prev_total_time is not None:
+                        # We can only record the last total time since we also want to include the send time.
+                        action["server_timing"]["prev_total_ms"] = prev_total_time * 1000
+
+                    await websocket.send(packer.pack(action))
+                
                 prev_total_time = time.monotonic() - start_time
 
             except websockets.ConnectionClosed:

@@ -18,6 +18,7 @@ class EnvMode(enum.Enum):
     ALOHA_SIM = "aloha_sim"
     DROID = "droid"
     LIBERO = "libero"
+    FRANKA = "franka"
 
 
 @dataclasses.dataclass
@@ -51,6 +52,12 @@ class Args:
     # Record the policy's behavior for debugging.
     record: bool = False
 
+    # Default number of action samples returned per infer_parallel request when the
+    # client does not specify its own value.  Set to 1 (the default) to keep all
+    # infer_parallel requests at a single sample unless the client overrides.
+    # Has no effect on regular infer requests, which always return a single action.
+    num_samples: int = 1
+
     # Specifies how to load the policy. If not provided, the default policy for the environment will be used.
     policy: Checkpoint | Default = dataclasses.field(default_factory=Default)
 
@@ -68,6 +75,10 @@ DEFAULT_CHECKPOINT: dict[EnvMode, Checkpoint] = {
     EnvMode.DROID: Checkpoint(
         config="pi05_droid",
         dir="gs://openpi-assets/checkpoints/pi05_droid",
+    ),
+    EnvMode.FRANKA: Checkpoint(
+        config="pi05_franka",
+        dir="gs://openpi-assets/checkpoints/pi05_base",
     ),
     EnvMode.LIBERO: Checkpoint(
         config="pi05_libero",
@@ -113,6 +124,7 @@ def main(args: Args) -> None:
         host="0.0.0.0",
         port=args.port,
         metadata=policy_metadata,
+        default_num_samples=args.num_samples,
     )
     server.serve_forever()
 

@@ -213,24 +213,58 @@ class Pi0(_model.BaseModel):
 
         return jnp.mean(jnp.square(v_t - u_t), axis=-1)
 
+    def _compute_velocity(
+            self,
+            observation: _model.Observation,
+            x_t: _model.Actions,
+            time: at.Float[at.Array, " b"],
+            prefix_tokens: at.Float[at.Array, "b s emb"],
+            prefix_mask: at.Bool[at.Array, "b s"],
+            kv_cache: tuple, # Assuming kv_cache type, adjust as needed
+        ) -> _model.Actions:
+            """Shared method to compute the velocity field v(x, t)."""
+            batch_size = x_t.shape[0]
+            suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
+                observation, x_t, jnp.broadcast_to(time, batch_size)
+            )
+
+            # Attention mask for how suffix attends to suffix
+            suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
+            # Attention mask for how suffix attends to prefix
+            prefix_attn_mask = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_tokens.shape[1])
+            # Combined mask for suffix queries attending to [prefix, suffix] keys/values
+            full_attn_mask = jnp.concatenate([prefix_attn_mask, suffix_attn_mask], axis=-1)
+
+            positions = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
+
+            (_, suffix_out), _ = self.PaliGemma.llm(
+                [None, suffix_tokens],
+                mask=full_attn_mask,
+                positions=positions,
+                kv_cache=kv_cache,
+                adarms_cond=[None, adarms_cond],
+            )
+            v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
+            return v_t
+
     @override
     def sample_actions(
         self,
         rng: at.KeyArrayLike,
         observation: _model.Observation,
         *,
-        num_steps: int | at.Int[at.Array, ""] = 10,
+        num_steps: int | at.Int[at.Array, ""] =10,
         noise: at.Float[at.Array, "b ah ad"] | None = None,
     ) -> _model.Actions:
         observation = _model.preprocess_observation(None, observation, train=False)
-        # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
-        # distribution. yes, this is the opposite of the pi0 paper, and I'm sorry.
         dt = -1.0 / num_steps
+        dt = jnp.asarray(dt, dtype=jnp.float32)
         batch_size = observation.state.shape[0]
+
         if noise is None:
             noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
 
-        # first fill KV cache with a forward pass of the prefix
+        # Pre-compute KV cache for the prefix
         prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
         prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
         positions = jnp.cumsum(prefix_mask, axis=1) - 1
@@ -238,42 +272,124 @@ class Pi0(_model.BaseModel):
 
         def step(carry):
             x_t, time = carry
-            suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
-                observation, x_t, jnp.broadcast_to(time, batch_size)
-            )
-            # `suffix_attn_mask` is shape (b, suffix_len, suffix_len) indicating how the suffix tokens can attend to each
-            # other
-            suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
-            # `prefix_attn_mask` is shape (b, suffix_len, prefix_len) indicating how the suffix tokens can attend to the
-            # prefix tokens
-            prefix_attn_mask = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_tokens.shape[1])
-            # `combined_mask` is shape (b, suffix_len, prefix_len + suffix_len) indicating how the suffix tokens (which
-            # generate the queries) can attend to the full prefix + suffix sequence (which generates the keys and values)
-            full_attn_mask = jnp.concatenate([prefix_attn_mask, suffix_attn_mask], axis=-1)
-            assert full_attn_mask.shape == (
-                batch_size,
-                suffix_tokens.shape[1],
-                prefix_tokens.shape[1] + suffix_tokens.shape[1],
-            )
-            # `positions` is shape (b, suffix_len) indicating the positions of the suffix tokens
-            positions = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
-
-            (prefix_out, suffix_out), _ = self.PaliGemma.llm(
-                [None, suffix_tokens],
-                mask=full_attn_mask,
-                positions=positions,
-                kv_cache=kv_cache,
-                adarms_cond=[None, adarms_cond],
-            )
-            assert prefix_out is None
-            v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
-
-            return x_t + dt * v_t, time + dt
+            # RK4 integrator
+            v_k1 = self._compute_velocity(observation, x_t, time, prefix_tokens, prefix_mask, kv_cache)
+            v_k2 = self._compute_velocity(observation, x_t + dt * v_k1 / 2, time + dt / 2, prefix_tokens, prefix_mask, kv_cache)
+            v_k3 = self._compute_velocity(observation, x_t + dt * v_k2 / 2, time + dt / 2, prefix_tokens, prefix_mask, kv_cache)
+            v_k4 = self._compute_velocity(observation, x_t + dt * v_k3, time + dt, prefix_tokens, prefix_mask, kv_cache)
+            x_next = x_t + dt * (v_k1 + 2 * v_k2 + 2 * v_k3 + v_k4) / 6
+            return x_next, time + dt
 
         def cond(carry):
-            x_t, time = carry
-            # robust to floating-point error
+            _, time = carry
             return time >= -dt / 2
 
         x_0, _ = jax.lax.while_loop(cond, step, (noise, 1.0))
         return x_0
+
+    def sample_actions_parallel(
+        self,
+        rng: at.KeyArrayLike,
+        observation: _model.Observation,
+        *,
+        num_samples: int = 8,
+        num_steps: int | at.Int[at.Array, ""] = 10,
+    ) -> _model.Actions:
+        """Sample num_samples action sequences in parallel, reusing the observation KV cache.
+
+        Unlike calling sample_actions N times, this method computes the vision encoder and
+        prefix LLM (KV cache) exactly once, then tiles the cached representation to run N
+        independent denoising trajectories with different noise. This avoids redundant compute
+        on the observation while still producing diverse action samples.
+
+        Args:
+            rng: Random key used to draw num_samples independent noise vectors.
+            observation: A batch-1 observation. The prefix KV cache is computed once from this.
+            num_samples: Number of action samples to draw in parallel.
+            num_steps: Number of RK4 integration steps per sample.
+
+        Returns:
+            Actions of shape (num_samples, action_horizon, action_dim).
+        """
+        observation = _model.preprocess_observation(None, observation, train=False)
+        dt = -1.0 / num_steps
+        dt = jnp.asarray(dt, dtype=jnp.float32)
+
+        # ── Step 1: compute prefix KV cache ONCE for the single observation ──────────
+        prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
+        prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
+        positions = jnp.cumsum(prefix_mask, axis=1) - 1
+        _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
+
+        # ── Step 2: tile the pre-computed cache to batch=num_samples ─────────────────
+        # Observation/token tensors have batch on axis=0; the kv_cache has shape
+        # (num_layers, batch, seq_len, num_heads, head_dim) so batch is axis=1.
+        def tile(x):
+            return jnp.repeat(x, num_samples, axis=0)
+
+        def tile_kv(x):
+            return jnp.repeat(x, num_samples, axis=1)
+
+        obs_tiled = jax.tree.map(tile, observation)
+        prefix_tokens_tiled = tile(prefix_tokens)
+        prefix_mask_tiled = tile(prefix_mask)
+        kv_cache_tiled = jax.tree.map(tile_kv, kv_cache)
+
+        # ── Step 3: draw num_samples independent noise vectors ───────────────────────
+        noise = jax.random.normal(rng, (num_samples, self.action_horizon, self.action_dim))
+
+        # ── Step 4: denoising loop (RK4) over the tiled batch ────────────────────────
+        def step(carry):
+            x_t, time = carry
+            v_k1 = self._compute_velocity(obs_tiled, x_t, time, prefix_tokens_tiled, prefix_mask_tiled, kv_cache_tiled)
+            v_k2 = self._compute_velocity(obs_tiled, x_t + dt * v_k1 / 2, time + dt / 2, prefix_tokens_tiled, prefix_mask_tiled, kv_cache_tiled)
+            v_k3 = self._compute_velocity(obs_tiled, x_t + dt * v_k2 / 2, time + dt / 2, prefix_tokens_tiled, prefix_mask_tiled, kv_cache_tiled)
+            v_k4 = self._compute_velocity(obs_tiled, x_t + dt * v_k3, time + dt, prefix_tokens_tiled, prefix_mask_tiled, kv_cache_tiled)
+            x_next = x_t + dt * (v_k1 + 2 * v_k2 + 2 * v_k3 + v_k4) / 6
+            return x_next, time + dt
+
+        def cond(carry):
+            _, time = carry
+            return time >= -dt / 2
+
+        x_0, _ = jax.lax.while_loop(cond, step, (noise, 1.0))
+        return x_0  # (num_samples, action_horizon, action_dim)
+
+    @override
+    def reverse_diffusion(
+        self,
+        rng: at.KeyArrayLike,
+        observation: _model.Observation,
+        clean_actions: _model.Actions,
+        *,
+        num_steps: int | at.Int[at.Array, ""] = 10,
+    ) -> _model.Actions:
+        """Reverse the flow matching process to get noise from clean actions."""
+        observation = _model.preprocess_observation(None, observation, train=False)
+        dt = 1.0 / num_steps  # Positive dt for forward integration in time
+        dt = jnp.asarray(dt, dtype=jnp.float32)
+
+        # Pre-compute KV cache for the prefix
+        prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
+        prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
+        positions = jnp.cumsum(prefix_mask, axis=1) - 1
+        _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
+
+        def reverse_step(carry):
+            x_t, time = carry
+            # RK4 integrator using the SAME velocity field
+            v_k1 = self._compute_velocity(observation, x_t, time, prefix_tokens, prefix_mask, kv_cache)
+            v_k2 = self._compute_velocity(observation, x_t + dt * v_k1 / 2, time + dt / 2, prefix_tokens, prefix_mask, kv_cache)
+            v_k3 = self._compute_velocity(observation, x_t + dt * v_k2 / 2, time + dt / 2, prefix_tokens, prefix_mask, kv_cache)
+            v_k4 = self._compute_velocity(observation, x_t + dt * v_k3, time + dt, prefix_tokens, prefix_mask, kv_cache)
+            x_next = x_t + dt * (v_k1 + 2 * v_k2 + 2 * v_k3 + v_k4) / 6
+            return x_next, time + dt
+
+        def cond(carry):
+            _, time = carry
+            # Integrate from t=0 to t=1
+            return time < 1.0 - dt / 2
+
+        # Start from clean_actions at time=0.0 and integrate to time=1.0
+        noise, _ = jax.lax.while_loop(cond, reverse_step, (clean_actions, 0.0))
+        return noise
