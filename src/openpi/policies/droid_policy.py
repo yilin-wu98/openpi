@@ -31,6 +31,7 @@ def _parse_image(image) -> np.ndarray:
 class DroidInputs(transforms.DataTransformFn):
     # Determines which model will be used.
     model_type: _model.ModelType
+    actual_horizon: int = None
 
     def __call__(self, data: dict) -> dict:
         gripper_pos = np.asarray(data["observation/gripper_position"])
@@ -64,7 +65,24 @@ class DroidInputs(transforms.DataTransformFn):
         }
 
         if "actions" in data:
-            inputs["actions"] = np.asarray(data["actions"])
+            ## here we first check the action shape to see if there is any padding 
+            
+            if self.actual_horizon is not None:
+                # we load (6, 24) actions 
+                ## we need to convert them into (18, 8)
+                ## then truncate to get (16, 8)
+              
+                actions = np.asarray(data["actions"])[:, :24]
+                horizon = actions.shape[0]
+             
+                actions = actions.reshape(-1, 8)
+              
+                inputs["actions"] = actions[:self.actual_horizon, :]
+                ## check if we need to pad the actions
+             
+            else:
+            
+                inputs["actions"] = np.asarray(data["actions"])
 
         if "prompt" in data:
             if isinstance(data["prompt"], bytes):

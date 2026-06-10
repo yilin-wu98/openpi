@@ -256,7 +256,7 @@ def create_data_loader(
     return create_torch_data_loader(
         data_config,
         model_config=config.model,
-        action_horizon=config.model.action_horizon,
+        action_horizon=config.model.action_horizon if config.data.short_horizon is None else config.data.short_horizon,
         batch_size=config.batch_size,
         sharding=sharding,
         shuffle=shuffle,

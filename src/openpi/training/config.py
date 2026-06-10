@@ -27,7 +27,7 @@ import openpi.training.misc.roboarena_config as roboarena_config
 import openpi.training.optimizer as _optimizer
 import openpi.training.weight_loaders as weight_loaders
 import openpi.transforms as _transforms
-
+import math
 ModelType: TypeAlias = _model.ModelType
 # Work around a tyro issue with using nnx.filterlib.Filter directly.
 Filter: TypeAlias = nnx.filterlib.Filter
@@ -95,6 +95,7 @@ class DataConfig:
     action_space: droid_rlds_dataset.DroidActionSpace | None = None
     # Path to the data filter file for DROID dataset
     filter_dict_path: str | None = None
+
 
 
 class GroupFactory(Protocol):
@@ -421,6 +422,9 @@ class LeRobotDROIDDataConfig(DataConfigFactory):
     To convert your custom DROID dataset (<10s of hours) to LeRobot format, see examples/droid/convert_droid_data_to_lerobot.py
     """
 
+    actual_horizon: int | None = None
+    short_horizon: int | None = None
+
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
         repack_transform = _transforms.Group(
@@ -440,9 +444,10 @@ class LeRobotDROIDDataConfig(DataConfigFactory):
         )
         # We assume joint *velocity* actions, so we should *not* apply an additional delta transform.
         data_transforms = _transforms.Group(
-            inputs=[droid_policy.DroidInputs(model_type=model_config.model_type)],
+            inputs=[droid_policy.DroidInputs(model_type=model_config.model_type, actual_horizon=self.actual_horizon)],
             outputs=[droid_policy.DroidOutputs()],
         )
+      
         model_transforms = ModelTransformFactory()(model_config)
 
         return dataclasses.replace(
@@ -450,6 +455,7 @@ class LeRobotDROIDDataConfig(DataConfigFactory):
             repack_transforms=repack_transform,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
+         
         )
 
 
@@ -622,20 +628,6 @@ _CONFIGS = [
         model=pi0_config.Pi0Config(action_horizon=15, pi05=True),
         data=SimpleDataConfig(
             assets=AssetsConfig(asset_id="droid"),
-            data_transforms=lambda model: _transforms.Group(
-                inputs=[droid_policy.DroidInputs(model_type=ModelType.PI05)],
-                outputs=[droid_policy.DroidOutputs()],
-            ),
-            base_config=DataConfig(
-                prompt_from_task=True,
-            ),
-        ),
-    ),
-    TrainConfig(
-        name="pi05_franka",
-        model=pi0_config.Pi0Config(pi05=True),
-        data=SimpleDataConfig(
-            assets=AssetsConfig(asset_id="franka"),
             data_transforms=lambda model: _transforms.Group(
                 inputs=[droid_policy.DroidInputs(model_type=ModelType.PI05)],
                 outputs=[droid_policy.DroidOutputs()],
@@ -897,11 +889,12 @@ _CONFIGS = [
         keep_period=10_000,
         num_workers=0,  # Important: RLDS DataLoader requires num_workers=0, handles multi-processing internally
     ),
+  
     TrainConfig(
         # This config is for fine-tuning pi05-DROID on a custom (smaller) DROID dataset.
         # Here, we use LeRobot data format (like for all other fine-tuning examples)
         # To convert your custom DROID dataset (<10s of hours) to LeRobot format, see examples/droid/convert_droid_data_to_lerobot.py
-        name="pi05_droid_finetune",
+        name="pi05_droid_finetune_real_syn_adv",
         model=pi0_config.Pi0Config(
             pi05=True,
             action_dim=32,  # pi05 is trained with 32-dim actions
@@ -909,31 +902,84 @@ _CONFIGS = [
         ),
         data=LeRobotDROIDDataConfig(
             # Replace with your custom DROID LeRobot dataset repo id.
-            repo_id="your_hf_username/my_droid_dataset",
+            repo_id = "yilin-wu/droid_synthetic_data_final_v2_real_syn_adv", 
             base_config=DataConfig(prompt_from_task=True),
             assets=AssetsConfig(
                 # Important: reuse the original DROID norm stats during fine-tuning!
                 assets_dir="gs://openpi-assets/checkpoints/pi05_droid/assets",
+             
+                asset_id="droid",
+            ),
+            actual_horizon = 16,
+            short_horizon = math.ceil(16/3)
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_droid/params"),
+        num_train_steps=20_000,#5_000,
+        save_interval=5000,#1000,
+        keep_period =5000, #100,
+        #num_train_steps = 5_000,
+        #save_interval = 1000,
+        #keep_period = 1000,
+        #lr_schedule=_optimizer.CosineDecaySchedule(warmup_steps=0,peak_lr=2.5e-6,decay_steps=10000,decay_lr=2.5e-6),
+        batch_size=32,
+    ),
+
+    
+    TrainConfig(
+        # This config is for fine-tuning pi05-DROID on a custom (smaller) DROID dataset.
+        # Here, we use LeRobot data format (like for all other fine-tuning examples)
+        # To convert your custom DROID dataset (<10s of hours) to LeRobot format, see examples/droid/convert_droid_data_to_lerobot.py
+        name="pi05_droid_finetune_real_rollout_all",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,  # pi05 is trained with 32-dim actions
+            action_horizon=16,
+        ),
+        data=LeRobotDROIDDataConfig(
+            # Replace with your custom DROID LeRobot dataset repo id.
+            repo_id="yilin-wu/droid_dataset_50_real_rollout",
+            base_config=DataConfig(prompt_from_task=True),
+            assets=AssetsConfig(
+                # Important: reuse the original DROID norm stats during fine-tuning!
+                assets_dir="gs://openpi-assets/checkpoints/pi05_droid/assets",
+                #assets_dir = "/ocean/projects/cis250269p/ywu18/openpi/assets/pi05_droid_finetune_real_rollout",
                 asset_id="droid",
             ),
         ),
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_droid/params"),
         num_train_steps=20_000,
+        save_interval=2000,
+        keep_period = 2000,
+        #lr_schedule=_optimizer.CosineDecaySchedule(warmup_steps=0,peak_lr=2.5e-6,decay_steps=10000,decay_lr=2.5e-6),
         batch_size=32,
-    ),
-    #
-    # ALOHA Sim configs. This config is used to demonstrate how to train on a simple simulated environment.
-    #
+    ), 
     TrainConfig(
-        name="pi0_aloha_sim",
-        model=pi0_config.Pi0Config(),
-        data=LeRobotAlohaDataConfig(
-            repo_id="lerobot/aloha_sim_transfer_cube_human",
-            default_prompt="Transfer cube",
-            use_delta_joint_actions=False,
-        ),
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
-        num_train_steps=20_000,
+        # This config is for fine-tuning pi05-DROID on a custom (smaller) DROID dataset.
+        # Here, we use LeRobot data format (like for all other fine-tuning examples)
+        # To convert your custom DROID dataset (<10s of hours) to LeRobot format, see examples/droid/convert_droid_data_to_lerobot.py
+        name="pi05_droid_finetune_demos_all",
+        model=pi0_config.Pi0Config(
+                pi05=True,
+                action_dim=32,  # pi05 is trained with 32-dim actions
+                action_horizon=16,
+                                    ),
+         data=LeRobotDROIDDataConfig(
+                         # Replace with your custom DROID LeRobot dataset repo id.
+                repo_id="yilin-wu/droid_dataset_50_demos",
+                base_config=DataConfig(prompt_from_task=True),
+                assets=AssetsConfig(
+                # Important: reuse the original DROID norm stats during fine-tuning!
+                assets_dir="gs://openpi-assets/checkpoints/pi05_droid/assets",
+                #assets_dir = "/ocean/projects/cis250269p/ywu18/openpi/assets/pi05_droid_finetune_real_rollout",
+                asset_id="droid",
+                                    ),),
+                weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_droid/params"),
+                num_train_steps=20_000,
+                save_interval=2000,
+                keep_period = 2000,
+                batch_size=32,
+                            
+                          
     ),
     #
     # Debugging configs.
